@@ -1,0 +1,102 @@
+name: Build Zirtech Scanner for Windows
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Build Windows companion app
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.3'
+          channel: stable
+          cache: true
+
+      - name: Verify build tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          flutter --version
+          if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
+            throw 'CMake is not available on this runner.'
+          }
+          if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+            throw 'Git is not available on this runner.'
+          }
+
+      - name: Locate and run Windows build script
+        id: build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $workspace = $env:GITHUB_WORKSPACE
+
+          # Search known layouts first, then recursively locate a valid project root.
+          $candidateScripts = @(
+            (Join-Path $workspace 'build_windows.ps1'),
+            (Join-Path $workspace 'Zirtech_Scanner_v3.18\build_windows.ps1')
+          ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
+
+          $scriptPath = $null
+          foreach ($candidate in $candidateScripts) {
+            $candidateRoot = Split-Path -Parent $candidate
+            if (Test-Path -LiteralPath (Join-Path $candidateRoot 'flutter_app\pubspec.yaml')) {
+              $scriptPath = $candidate
+              break
+            }
+          }
+
+          if (-not $scriptPath) {
+            $found = Get-ChildItem -LiteralPath $workspace -Filter 'build_windows.ps1' -File -Recurse |
+              Where-Object {
+                $_.FullName -notmatch '[\\/]\.git[\\/]' -and
+                (Test-Path -LiteralPath (Join-Path $_.DirectoryName 'flutter_app\pubspec.yaml'))
+              } | Select-Object -First 1
+            if ($found) { $scriptPath = $found.FullName }
+          }
+
+          if (-not $scriptPath) {
+            Write-Host 'Repository root contents:'
+            Get-ChildItem -LiteralPath $workspace -Force | Format-Table Name, Mode
+            throw 'Could not find build_windows.ps1 beside a flutter_app\pubspec.yaml. Check the repository folder layout.'
+          }
+
+          Write-Host "Using build script: $scriptPath"
+          & $scriptPath
+          if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {
+            throw "build_windows.ps1 returned exit code $LASTEXITCODE."
+          }
+
+          $projectRoot = Split-Path -Parent $scriptPath
+          $zipPath = Join-Path $projectRoot 'dist\Zirtech_Scanner_Windows_v3.18.zip'
+          if (-not (Test-Path -LiteralPath $zipPath -PathType Leaf)) {
+            throw "Build script completed but expected ZIP was not created: $zipPath"
+          }
+
+          $relativeZip = [System.IO.Path]::GetRelativePath($workspace, $zipPath)
+          "zip_path=$relativeZip" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "Verified artifact: $zipPath"
+
+      - name: Upload Windows ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: Zirtech-Scanner-Windows-v3.18
+          path: ${{ steps.build.outputs.zip_path }}
+          if-no-files-found: error
+          compression-level: 6
+          retention-days: 30
